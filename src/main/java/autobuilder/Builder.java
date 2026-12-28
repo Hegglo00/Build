@@ -103,8 +103,10 @@ class Builder {
         mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, aim.hit());
         p.swingHand(Hand.MAIN_HAND);
         aim = null;
+        // only blocks next to this one can have become possible, so only retry those
+        BlockPos placed = target;
+        skipped.removeIf(failed -> failed.get(0).getManhattanDistance(placed) <= 2);
         target = null;
-        skipped.clear(); // a new block may make failed spots work
         wait = 4;
     }
 
@@ -173,20 +175,15 @@ class Builder {
         if (targets.isEmpty()) { problem = "Finished, nothing left to place"; return false; }
         targets.sort(Comparator.<BlockPos>comparingInt(BlockPos::getY).thenComparingDouble(t -> t.getSquaredDistance(start)));
 
-        // finish one layer before the next: stop if this layer needs something we don't have
+        // lowest layer first; blocks we can't do yet are passed over and picked up later
         int layer = targets.get(0).getY();
-        for (BlockPos t : targets) {
-            BlockState want = schematic.getBlockState(t);
-            if (t.getY() == layer && !needsClicks(want, mc.world.getBlockState(t))
-                    && find(mc.player, want.getBlock().asItem()) < 0) {
-                problem = "Layer " + (layer - bottom + 1) + " needs " + want.getBlock().getName().getString()
-                        + ". Get more and press K again";
-                return false;
-            }
-        }
         BlockPos first = targets.get(0);
-        problem = "Layer " + (layer - bottom + 1) + ": can't reach or turn "
-                + schematic.getBlockState(first).getBlock().getName().getString() + " at " + first.toShortString();
+        String name = schematic.getBlockState(first).getBlock().getName().getString();
+        String why = find(mc.player, schematic.getBlockState(first).getBlock().asItem()) < 0
+                && !needsClicks(schematic.getBlockState(first), mc.world.getBlockState(first))
+                ? "you are out of " + name : "can't reach or turn " + name;
+        problem = "Stopped, " + targets.size() + " blocks left. Layer " + (layer - bottom + 1) + ": "
+                + why + " at " + first.toShortString();
         targets.removeIf(t -> !supported(mc, t) || !needsClicks(schematic.getBlockState(t), mc.world.getBlockState(t))
                 && find(mc.player, schematic.getBlockState(t).getBlock().asItem()) < 0);
 
