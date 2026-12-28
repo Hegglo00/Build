@@ -25,24 +25,21 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
-import java.util.HashSet;
-import java.util.Set;
+import java.util.*;
 
 class Builder {
-    private static final Set<String> DIRECTIONAL = Set.of("facing", "axis", "half", "face", "rotation", "type", "hinge");
+    private static final Set<String> DIRECTIONAL = Set.of("facing", "orientation", "attachment", "axis", "half", "face", "rotation", "type", "hinge");
     private record Aim(BlockHitResult hit, float yaw, float pitch) {}
 
     boolean running;
     private final Set<BlockPos> skipped = new HashSet<>();
     private BlockPos target;
     private Aim aim;
-    private int wait, stuck;
-    private double closest;
-    private BlockPos pillar;
-    private int pillarTicks;
+    private List<BlockPos> path = new ArrayList<>(); // places to stand, one block apart
+    private int step, wait, stuck;
 
     void start(MinecraftClient mc) {
-        running = true; target = null; aim = null; wait = 0; pillar = null; skipped.clear();
+        running = true; target = null; aim = null; wait = 0; skipped.clear();
         AutoBuilder.say(mc, "Building started");
     }
 
@@ -65,48 +62,22 @@ class Builder {
         if (schematic == null) { stop(mc, "No schematic loaded"); return; }
         if (mc.currentScreen != null) { keys(mc, false, false, false); return; }
         ClientPlayerEntity p = mc.player;
-        if (pillar != null) { jumpUp(mc, p); return; }
         if (wait > 0) { wait--; return; }
 
         if (target == null || !needed(mc, schematic, target)) {
-            aim = null; stuck = 0; closest = Double.MAX_VALUE;
-            target = nextTarget(mc, schematic);
-            if (target == null) {
-                stop(mc, skipped.isEmpty() ? "Nothing left to place nearby (check you have the blocks)"
-                        : "Done, but " + skipped.size() + " blocks could not be placed");
-                return;
-            }
-        }
-        BlockState wanted = schematic.getBlockState(target);
-        Vec3d center = Vec3d.ofCenter(target);
-        // only give up when we stop getting closer, not just because the walk is long
-        double distance = p.getEyePos().distanceTo(center);
-        if (distance < closest - 0.3) { closest = distance; stuck = 0; }
-        if (++stuck > 60) { skip(); return; }
-
-        if (p.getBoundingBox().intersects(new Box(target))) { // step out of the way
-            mc.options.sneakKey.setPressed(!safeAhead(mc, p, p.getYaw() + 180));
-            look(p, yawTo(p, center), 45);
-            keys(mc, false, true, false);
-            return;
-        }
-        if (distance > 3.8) {
-            double flat = Math.hypot(center.x - p.getX(), center.z - p.getZ());
-            if (flat < 3 && center.y - p.getEyeY() > 2.5) { // too high: pillar up
-                startPillar(mc, p, schematic);
-                return;
-            }
-            float yaw = yawTo(p, center);
-            look(p, yaw, 20);
-            // sneaking stops us at edges, so only sneak if the drop is too big
-            mc.options.sneakKey.setPressed(!safeAhead(mc, p, yaw));
-            keys(mc, true, false, p.horizontalCollision);
             aim = null;
-            return;
+            if (!plan(mc, schematic)) {
+                stop(mc, "Nothing else is reachable. Build a step up, or check you have the blocks");
+                return;
+            }
         }
+        if (step < path.size()) { walk(mc, p); return; }
+
+        keys(mc, false, false, false);
         // sneaking lets us click chests and hoppers without opening them
         mc.options.sneakKey.setPressed(true);
-        keys(mc, false, false, false);
+        BlockState wanted = schematic.getBlockState(target);
+        if (++stuck > 40 || p.getEyePos().distanceTo(Vec3d.ofCenter(target)) > 4.5) { skip(); return; }
 
         int slot = find(p, wanted.getBlock().asItem());
         if (slot < 0) { skip(); return; }
@@ -139,65 +110,88 @@ class Builder {
         aim = null;
     }
 
-    /** True if there is ground at most 3 blocks below the next step. */
-    private boolean safeAhead(MinecraftClient mc, ClientPlayerEntity p, float yaw) {
-        double rad = Math.toRadians(yaw);
-        BlockPos next = BlockPos.ofFloored(p.getX() - Math.sin(rad) * 0.7, p.getY(), p.getZ() + Math.cos(rad) * 0.7);
-        for (int down = 0; down <= 3; down++)
-            if (!mc.world.getBlockState(next.down(down)).isReplaceable()) return true;
-        return false;
-    }
-
-    private void startPillar(MinecraftClient mc, ClientPlayerEntity p, World schematic) {
-        keys(mc, false, false, false);
-        if (!p.isOnGround()) return;
-        BlockPos feet = p.getBlockPos();
-        int slot = -1;
-        for (Item item : new Item[]{Items.DIRT, Items.COBBLESTONE, Items.NETHERRACK})
-            if (slot < 0) slot = find(p, item);
-        if (slot < 0) { AutoBuilder.say(mc, "Need dirt or cobblestone to reach high blocks"); skip(); return; }
-        if (!schematic.getBlockState(feet).isAir()) { skip(); return; } // never fill a schematic spot
-        if (slot > 8) {
-            mc.interactionManager.clickSlot(p.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, p);
-            wait = 5;
-            return;
+    /** Picks the lowest, closest block we can get within reach of, and the route to a spot for it. */
+    private boolean plan(MinecraftClient mc, World schematic) {
+        // every spot we can walk or jump to, including on top of blocks already placed
+        BlockPos start = BlockPos.ofFloored(mc.player.getX(), mc.player.getY() + 0.5, mc.player.getZ());
+        Map<BlockPos, BlockPos> from = new LinkedHashMap<>();
+        Deque<BlockPos> queue = new ArrayDeque<>(List.of(start));
+        from.put(start, start);
+        while (!queue.isEmpty() && from.size() < 6000) {
+            BlockPos here = queue.poll();
+            for (Direction d : Direction.Type.HORIZONTAL) {
+                for (int dy = 1; dy >= -3; dy--) {
+                    BlockPos next = here.offset(d).up(dy);
+                    if (!standable(mc, next)) continue;
+                    if (dy == 1 && !open(mc, here.up(2))) continue; // no room to jump
+                    if (dy < 0 && !open(mc, here.offset(d).up())) continue;
+                    if (from.putIfAbsent(next, here) == null) queue.add(next);
+                    break;
+                }
+            }
         }
-        p.getInventory().setSelectedSlot(slot);
-        pillar = feet;
-        pillarTicks = 0;
-    }
 
-    private void jumpUp(MinecraftClient mc, ClientPlayerEntity p) {
-        mc.options.sneakKey.setPressed(true);
-        keys(mc, false, false, true);
-        look(p, p.getYaw(), 90);
-        if (p.getY() >= pillar.getY() + 1.05) {
-            var hit = new BlockHitResult(Vec3d.ofBottomCenter(pillar), Direction.UP, pillar.down(), false);
-            mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
-            p.swingHand(Hand.MAIN_HAND);
-        } else if (++pillarTicks < 20) return;
-        keys(mc, false, false, false);
-        pillar = null;
-        stuck = 0;
-        wait = 6;
-    }
-
-    private BlockPos nextTarget(MinecraftClient mc, World schematic) {
-        BlockPos best = null, here = mc.player.getBlockPos();
+        List<BlockPos> targets = new ArrayList<>();
         for (var placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
             if (!placement.isEnabled()) continue;
             for (var box : placement.getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED).values()) {
                 for (BlockPos pos : BlockPos.iterate(box.getPos1(), box.getPos2())) {
-                    if (skipped.contains(pos) || !needed(mc, schematic, pos)) continue;
-                    if (find(mc.player, schematic.getBlockState(pos).getBlock().asItem()) < 0) continue;
-                    // lowest layer first, then closest
-                    if (best == null || pos.getY() < best.getY()
-                            || pos.getY() == best.getY() && pos.getSquaredDistance(here) < best.getSquaredDistance(here))
-                        best = pos.toImmutable();
+                    if (skipped.contains(pos) || !needed(mc, schematic, pos) || !supported(mc, pos)) continue;
+                    if (find(mc.player, schematic.getBlockState(pos).getBlock().asItem()) >= 0) targets.add(pos.toImmutable());
                 }
             }
         }
-        return best;
+        targets.sort(Comparator.<BlockPos>comparingInt(BlockPos::getY).thenComparingDouble(t -> t.getSquaredDistance(start)));
+
+        for (BlockPos t : targets) {
+            for (BlockPos spot : from.keySet()) { // nearest spots come first
+                if (spot.equals(t) || spot.up().equals(t)) continue;
+                Vec3d eye = Vec3d.ofBottomCenter(spot).add(0, 1.27, 0);
+                if (eye.distanceTo(Vec3d.ofCenter(t)) > 3.8) continue;
+                path = new ArrayList<>();
+                for (BlockPos at = spot; !at.equals(start); at = from.get(at)) path.add(at);
+                path.add(start);
+                Collections.reverse(path);
+                target = t;
+                step = 0;
+                stuck = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void walk(MinecraftClient mc, ClientPlayerEntity p) {
+        BlockPos next = path.get(step);
+        Vec3d goal = Vec3d.ofBottomCenter(next);
+        double flat = Math.hypot(goal.x - p.getX(), goal.z - p.getZ());
+        if (flat < 0.25 && Math.abs(p.getY() - next.getY()) < 0.6) {
+            step++;
+            stuck = 0;
+            keys(mc, false, false, false);
+            return;
+        }
+        if (++stuck > 40) { skip(); return; }
+        look(p, yawTo(p, goal), 20);
+        // stay sneaking (cannot fall off) unless we are meant to step down
+        mc.options.sneakKey.setPressed(next.getY() >= p.getY() - 0.5);
+        keys(mc, true, false, next.getY() > p.getY() + 0.5 && p.isOnGround());
+    }
+
+    private boolean standable(MinecraftClient mc, BlockPos pos) {
+        return open(mc, pos) && open(mc, pos.up())
+                && !mc.world.getBlockState(pos.down()).getCollisionShape(mc.world, pos.down()).isEmpty();
+    }
+
+    private boolean open(MinecraftClient mc, BlockPos pos) {
+        BlockState state = mc.world.getBlockState(pos);
+        return state.getCollisionShape(mc.world, pos).isEmpty() && state.getFluidState().isEmpty();
+    }
+
+    private boolean supported(MinecraftClient mc, BlockPos pos) {
+        for (Direction d : Direction.values())
+            if (!mc.world.getBlockState(pos.offset(d)).isReplaceable()) return true;
+        return !mc.world.getBlockState(pos).isReplaceable(); // second half of a double slab
     }
 
     private boolean needed(MinecraftClient mc, World schematic, BlockPos pos) {
