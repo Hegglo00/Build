@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1, "id": "autobuilder", "version": "1.0.0", "name": "Auto Builder",
+  "environment": "client",
+  "entrypoints": { "client": ["autobuilder.AutoBuilder"] },
+  "depends": { "minecraft": "1.21.5", "fabric-api": "*", "litematica": "*" }
+}
