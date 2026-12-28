@@ -5,6 +5,8 @@ import fi.dy.masa.litematica.schematic.placement.SubRegionPlacement;
 import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.ChestBlock;
+import net.minecraft.block.ComparatorBlock;
+import net.minecraft.block.RepeaterBlock;
 import net.minecraft.block.enums.BedPart;
 import net.minecraft.block.enums.ChestType;
 import net.minecraft.block.enums.DoubleBlockHalf;
@@ -32,7 +34,8 @@ class Builder {
     private record Aim(BlockHitResult hit, float yaw, float pitch) {}
 
     boolean running;
-    private final Set<BlockPos> skipped = new HashSet<>();
+    private final Set<List<BlockPos>> skipped = new HashSet<>(); // (block, standing spot) pairs that failed
+    private String problem = "";
     private BlockPos target;
     private Aim aim;
     private List<BlockPos> path = new ArrayList<>(); // places to stand, one block apart
@@ -66,14 +69,15 @@ class Builder {
 
         if (target == null || !needed(mc, schematic, target)) {
             aim = null;
-            if (!plan(mc, schematic)) {
-                stop(mc, "Nothing else is reachable. Build a step up, or check you have the blocks");
-                return;
-            }
+            if (!plan(mc, schematic)) { stop(mc, problem); return; }
         }
         if (step < path.size()) { walk(mc, p); return; }
 
         keys(mc, false, false, false);
+        if (needsClicks(schematic.getBlockState(target), mc.world.getBlockState(target))) {
+            adjust(mc, p);
+            return;
+        }
         // sneaking lets us click chests and hoppers without opening them
         mc.options.sneakKey.setPressed(true);
         BlockState wanted = schematic.getBlockState(target);
@@ -100,12 +104,37 @@ class Builder {
         p.swingHand(Hand.MAIN_HAND);
         aim = null;
         target = null;
-        skipped.clear(); // a new block may make skipped ones possible
+        skipped.clear(); // a new block may make failed spots work
         wait = 4;
     }
 
+    /** Right-click a placed repeater (delay) or comparator (mode) until it matches. */
+    private void adjust(MinecraftClient mc, ClientPlayerEntity p) {
+        mc.options.sneakKey.setPressed(false);
+        if (++stuck > 40) { skip(); return; }
+        if (p.isSneaking()) return;
+        Vec3d point = Vec3d.ofBottomCenter(target).add(0, 0.125, 0);
+        if (p.getEyePos().distanceTo(point) > 4.5) { skip(); return; }
+        look(p, yawTo(p, point), 45);
+        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(point, Direction.UP, target, false));
+        p.swingHand(Hand.MAIN_HAND);
+        stuck = 0;
+        wait = 8; // let the server update before checking again
+    }
+
+    private boolean needsClicks(BlockState want, BlockState have) {
+        if (!have.isOf(want.getBlock())) return false;
+        for (Property<?> prop : want.getProperties()) {
+            String name = prop.getName();
+            if ((name.equals("delay") && want.getBlock() instanceof RepeaterBlock
+                    || name.equals("mode") && want.getBlock() instanceof ComparatorBlock)
+                    && !want.get(prop).equals(have.get(prop))) return true;
+        }
+        return false;
+    }
+
     private void skip() {
-        skipped.add(target);
+        skipped.add(List.of(target, path.get(path.size() - 1))); // try the same block from another spot
         target = null;
         aim = null;
     }
@@ -132,20 +161,38 @@ class Builder {
         }
 
         List<BlockPos> targets = new ArrayList<>();
+        int bottom = Integer.MAX_VALUE;
         for (var placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
             if (!placement.isEnabled()) continue;
             for (var box : placement.getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED).values()) {
-                for (BlockPos pos : BlockPos.iterate(box.getPos1(), box.getPos2())) {
-                    if (skipped.contains(pos) || !needed(mc, schematic, pos) || !supported(mc, pos)) continue;
-                    if (find(mc.player, schematic.getBlockState(pos).getBlock().asItem()) >= 0) targets.add(pos.toImmutable());
-                }
+                bottom = Math.min(bottom, Math.min(box.getPos1().getY(), box.getPos2().getY()));
+                for (BlockPos pos : BlockPos.iterate(box.getPos1(), box.getPos2()))
+                    if (needed(mc, schematic, pos)) targets.add(pos.toImmutable());
             }
         }
+        if (targets.isEmpty()) { problem = "Finished, nothing left to place"; return false; }
         targets.sort(Comparator.<BlockPos>comparingInt(BlockPos::getY).thenComparingDouble(t -> t.getSquaredDistance(start)));
+
+        // finish one layer before the next: stop if this layer needs something we don't have
+        int layer = targets.get(0).getY();
+        for (BlockPos t : targets) {
+            BlockState want = schematic.getBlockState(t);
+            if (t.getY() == layer && !needsClicks(want, mc.world.getBlockState(t))
+                    && find(mc.player, want.getBlock().asItem()) < 0) {
+                problem = "Layer " + (layer - bottom + 1) + " needs " + want.getBlock().getName().getString()
+                        + ". Get more and press K again";
+                return false;
+            }
+        }
+        BlockPos first = targets.get(0);
+        problem = "Layer " + (layer - bottom + 1) + ": can't reach or turn "
+                + schematic.getBlockState(first).getBlock().getName().getString() + " at " + first.toShortString();
+        targets.removeIf(t -> !supported(mc, t) || !needsClicks(schematic.getBlockState(t), mc.world.getBlockState(t))
+                && find(mc.player, schematic.getBlockState(t).getBlock().asItem()) < 0);
 
         for (BlockPos t : targets) {
             for (BlockPos spot : from.keySet()) { // nearest spots come first
-                if (spot.equals(t) || spot.up().equals(t)) continue;
+                if (spot.equals(t) || spot.up().equals(t) || skipped.contains(List.of(t, spot))) continue;
                 Vec3d eye = Vec3d.ofBottomCenter(spot).add(0, 1.27, 0);
                 if (eye.distanceTo(Vec3d.ofCenter(t)) > 3.8) continue;
                 path = new ArrayList<>();
@@ -191,7 +238,7 @@ class Builder {
     private boolean supported(MinecraftClient mc, BlockPos pos) {
         for (Direction d : Direction.values())
             if (!mc.world.getBlockState(pos.offset(d)).isReplaceable()) return true;
-        return !mc.world.getBlockState(pos).isReplaceable(); // second half of a double slab
+        return !mc.world.getBlockState(pos).isReplaceable(); // already there (slab half, repeater)
     }
 
     private boolean needed(MinecraftClient mc, World schematic, BlockPos pos) {
@@ -200,7 +247,7 @@ class Builder {
         // second halves of doors and beds place themselves
         if (want.contains(Properties.DOUBLE_BLOCK_HALF) && want.get(Properties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.UPPER) return false;
         if (want.contains(Properties.BED_PART) && want.get(Properties.BED_PART) == BedPart.HEAD) return false;
-        return have.isReplaceable() || halfSlab(want, have);
+        return have.isReplaceable() || halfSlab(want, have) || needsClicks(want, have);
     }
 
     private boolean halfSlab(BlockState want, BlockState have) {
