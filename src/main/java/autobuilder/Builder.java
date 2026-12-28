@@ -191,19 +191,24 @@ class Builder {
                 && find(mc.player, schematic.getBlockState(t).getBlock().asItem()) < 0);
 
         for (BlockPos t : targets) {
+            // best: feet level with the block, which means standing on the finished layer below it
+            BlockPos best = null;
             for (BlockPos spot : from.keySet()) { // nearest spots come first
                 if (spot.equals(t) || spot.up().equals(t) || skipped.contains(List.of(t, spot))) continue;
                 Vec3d eye = Vec3d.ofBottomCenter(spot).add(0, 1.27, 0);
                 if (eye.distanceTo(Vec3d.ofCenter(t)) > 3.8) continue;
-                path = new ArrayList<>();
-                for (BlockPos at = spot; !at.equals(start); at = from.get(at)) path.add(at);
-                path.add(start);
-                Collections.reverse(path);
-                target = t;
-                step = 0;
-                stuck = 0;
-                return true;
+                if (best == null || Math.abs(spot.getY() - t.getY()) < Math.abs(best.getY() - t.getY())) best = spot;
+                if (best.getY() == t.getY()) break;
             }
+            if (best == null) continue;
+            path = new ArrayList<>();
+            for (BlockPos at = best; !at.equals(start); at = from.get(at)) path.add(at);
+            path.add(start);
+            Collections.reverse(path);
+            target = t;
+            step = 0;
+            stuck = 0;
+            return true;
         }
         return false;
     }
@@ -220,8 +225,12 @@ class Builder {
         }
         if (++stuck > 40) { skip(); return; }
         look(p, yawTo(p, goal), 20);
-        // stay sneaking (cannot fall off) unless we are meant to step down
-        mc.options.sneakKey.setPressed(next.getY() >= p.getY() - 0.5);
+        // walk normally, only crouch right next to a drop we don't want to take
+        double length = Math.max(flat, 0.01);
+        BlockPos ahead = BlockPos.ofFloored(p.getX() + (goal.x - p.getX()) / length * 0.6, p.getY() + 0.5,
+                p.getZ() + (goal.z - p.getZ()) / length * 0.6);
+        boolean drop = open(mc, ahead.down()) && open(mc, ahead.down(2));
+        mc.options.sneakKey.setPressed(drop && next.getY() >= p.getY() - 0.5);
         keys(mc, true, false, next.getY() > p.getY() + 0.5 && p.isOnGround());
     }
 
