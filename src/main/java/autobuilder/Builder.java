@@ -36,6 +36,7 @@ class Builder {
     boolean running;
     private final Set<List<BlockPos>> skipped = new HashSet<>(); // (block, standing spot) pairs that failed
     private String problem = "";
+    private BlockPos pretend; // treated as solid while testing what a placement would block
     private BlockPos target;
     private Aim aim;
     private List<BlockPos> path = new ArrayList<>(); // places to stand, one block apart
@@ -145,22 +146,8 @@ class Builder {
     private boolean plan(MinecraftClient mc, World schematic) {
         // every spot we can walk or jump to, including on top of blocks already placed
         BlockPos start = BlockPos.ofFloored(mc.player.getX(), mc.player.getY() + 0.5, mc.player.getZ());
-        Map<BlockPos, BlockPos> from = new LinkedHashMap<>();
-        Deque<BlockPos> queue = new ArrayDeque<>(List.of(start));
-        from.put(start, start);
-        while (!queue.isEmpty() && from.size() < 6000) {
-            BlockPos here = queue.poll();
-            for (Direction d : Direction.Type.HORIZONTAL) {
-                for (int dy = 1; dy >= -3; dy--) {
-                    BlockPos next = here.offset(d).up(dy);
-                    if (!standable(mc, next)) continue;
-                    if (dy == 1 && !open(mc, here.up(2))) continue; // no room to jump
-                    if (dy < 0 && !open(mc, here.offset(d).up())) continue;
-                    if (from.putIfAbsent(next, here) == null) queue.add(next);
-                    break;
-                }
-            }
-        }
+        pretend = null;
+        Map<BlockPos, BlockPos> from = reach(mc, start);
 
         List<BlockPos> targets = new ArrayList<>();
         int bottom = Integer.MAX_VALUE;
@@ -173,41 +160,104 @@ class Builder {
             }
         }
         if (targets.isEmpty()) { problem = "Finished, nothing left to place"; return false; }
-        targets.sort(Comparator.<BlockPos>comparingInt(BlockPos::getY).thenComparingDouble(t -> t.getSquaredDistance(start)));
+        // close blocks first, with a mild preference for low ones so there is something to climb
+        int floor = bottom;
+        targets.sort(Comparator.comparingDouble((BlockPos t) -> Math.sqrt(t.getSquaredDistance(start)) + 2 * (t.getY() - floor)));
+        problem = explain(mc, schematic, targets, from);
 
-        // lowest layer first; blocks we can't do yet are passed over and picked up later
-        int layer = targets.get(0).getY();
-        BlockPos first = targets.get(0);
-        String name = schematic.getBlockState(first).getBlock().getName().getString();
-        String why = find(mc.player, schematic.getBlockState(first).getBlock().asItem()) < 0
-                && !needsClicks(schematic.getBlockState(first), mc.world.getBlockState(first))
-                ? "you are out of " + name : "can't reach or turn " + name;
-        problem = "Stopped, " + targets.size() + " blocks left. Layer " + (layer - bottom + 1) + ": "
-                + why + " at " + first.toShortString();
-        targets.removeIf(t -> !supported(mc, t) || !needsClicks(schematic.getBlockState(t), mc.world.getBlockState(t))
+        List<BlockPos> ready = new ArrayList<>(targets);
+        ready.removeIf(t -> !supported(mc, t) || !needsClicks(schematic.getBlockState(t), mc.world.getBlockState(t))
                 && find(mc.player, schematic.getBlockState(t).getBlock().asItem()) < 0);
+        // blocks we can get to right now; a placement must not take any of these away
+        List<BlockPos> reachable = new ArrayList<>(targets);
+        reachable.removeIf(t -> spotFor(t, from.keySet()) == null);
 
-        for (BlockPos t : targets) {
-            // best: feet level with the block, which means standing on the finished layer below it
-            BlockPos best = null;
-            for (BlockPos spot : from.keySet()) { // nearest spots come first
-                if (spot.equals(t) || spot.up().equals(t) || skipped.contains(List.of(t, spot))) continue;
-                Vec3d eye = Vec3d.ofBottomCenter(spot).add(0, 1.27, 0);
-                if (eye.distanceTo(Vec3d.ofCenter(t)) > 3.8) continue;
-                if (best == null || Math.abs(spot.getY() - t.getY()) < Math.abs(best.getY() - t.getY())) best = spot;
-                if (best.getY() == t.getY()) break;
-            }
-            if (best == null) continue;
-            path = new ArrayList<>();
-            for (BlockPos at = best; !at.equals(start); at = from.get(at)) path.add(at);
-            path.add(start);
-            Collections.reverse(path);
-            target = t;
-            step = 0;
-            stuck = 0;
+        BlockPos fallback = null, fallbackSpot = null;
+        int tested = 0;
+        for (BlockPos t : ready) {
+            BlockPos spot = spotFor(t, from.keySet());
+            if (spot == null) continue;
+            if (fallback == null) { fallback = t; fallbackSpot = spot; }
+            if (++tested > 40) break;
+            if (blocksOthers(mc, schematic, t, spot, reachable)) continue;
+            go(t, spot, start, from);
             return true;
         }
+        if (fallback == null) return false;
+        go(fallback, fallbackSpot, start, from);
+        return true;
+    }
+
+    private void go(BlockPos t, BlockPos spot, BlockPos start, Map<BlockPos, BlockPos> from) {
+        path = new ArrayList<>();
+        for (BlockPos at = spot; !at.equals(start); at = from.get(at)) path.add(at);
+        path.add(start);
+        Collections.reverse(path);
+        target = t;
+        step = 0;
+        stuck = 0;
+    }
+
+    /** Nearest spot, preferably level with the block, that it can be placed from. */
+    private BlockPos spotFor(BlockPos t, Set<BlockPos> spots) {
+        BlockPos best = null;
+        for (BlockPos spot : spots) {
+            if (!inReach(spot, t) || skipped.contains(List.of(t, spot))) continue;
+            if (best == null || Math.abs(spot.getY() - t.getY()) < Math.abs(best.getY() - t.getY())) best = spot;
+            if (best.getY() == t.getY()) break;
+        }
+        return best;
+    }
+
+    private static boolean inReach(BlockPos spot, BlockPos t) {
+        return !spot.equals(t) && !spot.up().equals(t)
+                && Vec3d.ofBottomCenter(spot).add(0, 1.27, 0).distanceTo(Vec3d.ofCenter(t)) <= 3.8;
+    }
+
+    /** Would filling this block leave another one with nowhere to place it from? */
+    private boolean blocksOthers(MinecraftClient mc, World schematic, BlockPos t, BlockPos spot, List<BlockPos> others) {
+        if (schematic.getBlockState(t).getCollisionShape(schematic, t).isEmpty()) return false;
+        pretend = t;
+        Set<BlockPos> after = reach(mc, spot).keySet();
+        pretend = null;
+        for (BlockPos other : others) {
+            if (!other.equals(t) && spotFor(other, after) == null) return true;
+        }
         return false;
+    }
+
+    /** Every spot we can walk or jump to, including on top of blocks already placed. */
+    private Map<BlockPos, BlockPos> reach(MinecraftClient mc, BlockPos start) {
+        Map<BlockPos, BlockPos> from = new LinkedHashMap<>();
+        Deque<BlockPos> queue = new ArrayDeque<>(List.of(start));
+        from.put(start, start);
+        while (!queue.isEmpty() && from.size() < 3000) {
+            BlockPos here = queue.poll();
+            for (Direction d : Direction.Type.HORIZONTAL) {
+                for (int dy = 1; dy >= -3; dy--) {
+                    BlockPos next = here.offset(d).up(dy);
+                    if (!standable(mc, next)) continue;
+                    if (dy == 1 && !open(mc, here.up(2))) continue; // no room to jump
+                    if (dy < 0 && !open(mc, here.offset(d).up())) continue;
+                    if (from.putIfAbsent(next, here) == null) queue.add(next);
+                    break;
+                }
+            }
+        }
+        return from;
+    }
+
+    /** The real reason the first remaining block is stuck. */
+    private String explain(MinecraftClient mc, World schematic, List<BlockPos> targets, Map<BlockPos, BlockPos> from) {
+        BlockPos t = targets.get(0);
+        BlockState want = schematic.getBlockState(t);
+        String why;
+        if (!needsClicks(want, mc.world.getBlockState(t)) && find(mc.player, want.getBlock().asItem()) < 0) why = "you are out of it";
+        else if (!supported(mc, t)) why = "nothing next to it to place against";
+        else if (from.keySet().stream().noneMatch(spot -> inReach(spot, t))) why = "no spot to stand within reach";
+        else why = "tried every spot, could not place or turn it";
+        return "Stopped, " + targets.size() + " left. " + want.getBlock().getName().getString()
+                + " at " + t.toShortString() + ": " + why;
     }
 
     private void walk(MinecraftClient mc, ClientPlayerEntity p) {
@@ -232,11 +282,12 @@ class Builder {
     }
 
     private boolean standable(MinecraftClient mc, BlockPos pos) {
-        return open(mc, pos) && open(mc, pos.up())
-                && !mc.world.getBlockState(pos.down()).getCollisionShape(mc.world, pos.down()).isEmpty();
+        return open(mc, pos) && open(mc, pos.up()) && (pos.down().equals(pretend)
+                || !mc.world.getBlockState(pos.down()).getCollisionShape(mc.world, pos.down()).isEmpty());
     }
 
     private boolean open(MinecraftClient mc, BlockPos pos) {
+        if (pos.equals(pretend)) return false;
         BlockState state = mc.world.getBlockState(pos);
         return state.getCollisionShape(mc.world, pos).isEmpty() && state.getFluidState().isEmpty();
     }
