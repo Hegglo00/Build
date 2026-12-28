@@ -37,9 +37,12 @@ class Builder {
     private BlockPos target;
     private Aim aim;
     private int wait, stuck;
+    private double closest;
+    private BlockPos pillar;
+    private int pillarTicks;
 
     void start(MinecraftClient mc) {
-        running = true; target = null; aim = null; wait = 0; skipped.clear();
+        running = true; target = null; aim = null; wait = 0; pillar = null; skipped.clear();
         AutoBuilder.say(mc, "Building started");
     }
 
@@ -61,13 +64,12 @@ class Builder {
         World schematic = SchematicWorldHandler.getSchematicWorld();
         if (schematic == null) { stop(mc, "No schematic loaded"); return; }
         if (mc.currentScreen != null) { keys(mc, false, false, false); return; }
-        // sneaking lets us click chests and hoppers without opening them
-        mc.options.sneakKey.setPressed(true);
-        if (wait > 0) { wait--; return; }
         ClientPlayerEntity p = mc.player;
+        if (pillar != null) { jumpUp(mc, p); return; }
+        if (wait > 0) { wait--; return; }
 
         if (target == null || !needed(mc, schematic, target)) {
-            aim = null; stuck = 0;
+            aim = null; stuck = 0; closest = Double.MAX_VALUE;
             target = nextTarget(mc, schematic);
             if (target == null) {
                 stop(mc, skipped.isEmpty() ? "Nothing left to place nearby (check you have the blocks)"
@@ -75,25 +77,39 @@ class Builder {
                 return;
             }
         }
-        if (++stuck > 100) { skipped.add(target); target = null; return; }
-
         BlockState wanted = schematic.getBlockState(target);
         Vec3d center = Vec3d.ofCenter(target);
+        // only give up when we stop getting closer, not just because the walk is long
+        double distance = p.getEyePos().distanceTo(center);
+        if (distance < closest - 0.3) { closest = distance; stuck = 0; }
+        if (++stuck > 60) { skip(); return; }
+
         if (p.getBoundingBox().intersects(new Box(target))) { // step out of the way
+            mc.options.sneakKey.setPressed(!safeAhead(mc, p, p.getYaw() + 180));
             look(p, yawTo(p, center), 45);
             keys(mc, false, true, false);
             return;
         }
-        if (p.getEyePos().distanceTo(center) > 3.8) { // walk closer
-            look(p, yawTo(p, center), 20);
+        if (distance > 3.8) {
+            double flat = Math.hypot(center.x - p.getX(), center.z - p.getZ());
+            if (flat < 3 && center.y - p.getEyeY() > 2.5) { // too high: pillar up
+                startPillar(mc, p, schematic);
+                return;
+            }
+            float yaw = yawTo(p, center);
+            look(p, yaw, 20);
+            // sneaking stops us at edges, so only sneak if the drop is too big
+            mc.options.sneakKey.setPressed(!safeAhead(mc, p, yaw));
             keys(mc, true, false, p.horizontalCollision);
             aim = null;
             return;
         }
+        // sneaking lets us click chests and hoppers without opening them
+        mc.options.sneakKey.setPressed(true);
         keys(mc, false, false, false);
 
         int slot = find(p, wanted.getBlock().asItem());
-        if (slot < 0) { target = null; return; }
+        if (slot < 0) { skip(); return; }
         if (slot > 8) {
             mc.interactionManager.clickSlot(p.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, p);
             wait = 5;
@@ -104,14 +120,66 @@ class Builder {
 
         if (aim == null) { // turn first, place a couple of ticks later so the server sees the rotation
             aim = solve(mc, schematic, target, wanted);
-            if (aim != null) { look(p, aim.yaw(), aim.pitch()); wait = 2; }
+            if (aim == null) skip(); // can't be placed from here, do another block first
+            else { look(p, aim.yaw(), aim.pitch()); wait = 2; }
             return;
         }
         look(p, aim.yaw(), aim.pitch());
         mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, aim.hit());
         p.swingHand(Hand.MAIN_HAND);
         aim = null;
-        wait = 5;
+        target = null;
+        skipped.clear(); // a new block may make skipped ones possible
+        wait = 4;
+    }
+
+    private void skip() {
+        skipped.add(target);
+        target = null;
+        aim = null;
+    }
+
+    /** True if there is ground at most 3 blocks below the next step. */
+    private boolean safeAhead(MinecraftClient mc, ClientPlayerEntity p, float yaw) {
+        double rad = Math.toRadians(yaw);
+        BlockPos next = BlockPos.ofFloored(p.getX() - Math.sin(rad) * 0.7, p.getY(), p.getZ() + Math.cos(rad) * 0.7);
+        for (int down = 0; down <= 3; down++)
+            if (!mc.world.getBlockState(next.down(down)).isReplaceable()) return true;
+        return false;
+    }
+
+    private void startPillar(MinecraftClient mc, ClientPlayerEntity p, World schematic) {
+        keys(mc, false, false, false);
+        if (!p.isOnGround()) return;
+        BlockPos feet = p.getBlockPos();
+        int slot = -1;
+        for (Item item : new Item[]{Items.DIRT, Items.COBBLESTONE, Items.NETHERRACK})
+            if (slot < 0) slot = find(p, item);
+        if (slot < 0) { AutoBuilder.say(mc, "Need dirt or cobblestone to reach high blocks"); skip(); return; }
+        if (!schematic.getBlockState(feet).isAir()) { skip(); return; } // never fill a schematic spot
+        if (slot > 8) {
+            mc.interactionManager.clickSlot(p.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, p);
+            wait = 5;
+            return;
+        }
+        p.getInventory().setSelectedSlot(slot);
+        pillar = feet;
+        pillarTicks = 0;
+    }
+
+    private void jumpUp(MinecraftClient mc, ClientPlayerEntity p) {
+        mc.options.sneakKey.setPressed(true);
+        keys(mc, false, false, true);
+        look(p, p.getYaw(), 90);
+        if (p.getY() >= pillar.getY() + 1.05) {
+            var hit = new BlockHitResult(Vec3d.ofBottomCenter(pillar), Direction.UP, pillar.down(), false);
+            mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
+            p.swingHand(Hand.MAIN_HAND);
+        } else if (++pillarTicks < 20) return;
+        keys(mc, false, false, false);
+        pillar = null;
+        stuck = 0;
+        wait = 6;
     }
 
     private BlockPos nextTarget(MinecraftClient mc, World schematic) {
