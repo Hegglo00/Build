@@ -36,6 +36,7 @@ class Builder {
     boolean running;
     private final Set<List<BlockPos>> skipped = new HashSet<>(); // (block, standing spot) pairs that failed
     private String problem = "";
+    private boolean sent; // a placement was sent and has not been checked yet
     private BlockPos pretend; // treated as solid while testing what a placement would block
     private BlockPos target;
     private Aim aim;
@@ -43,7 +44,7 @@ class Builder {
     private int step, wait, stuck;
 
     void start(MinecraftClient mc) {
-        running = true; target = null; aim = null; wait = 0; skipped.clear();
+        running = true; target = null; aim = null; wait = 0; sent = false; skipped.clear();
         AutoBuilder.say(mc, "Building started");
     }
 
@@ -67,6 +68,8 @@ class Builder {
         if (mc.currentScreen != null) { keys(mc, false, false, false); return; }
         ClientPlayerEntity p = mc.player;
         if (wait > 0) { wait--; return; }
+
+        if (sent) { check(mc, schematic); return; }
 
         if (target == null || !needed(mc, schematic, target)) {
             aim = null;
@@ -104,11 +107,24 @@ class Builder {
         mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, aim.hit());
         p.swingHand(Hand.MAIN_HAND);
         aim = null;
-        // only blocks next to this one can have become possible, so only retry those
-        BlockPos placed = target;
-        skipped.removeIf(failed -> failed.get(0).getManhattanDistance(placed) <= 2);
-        target = null;
-        wait = 4;
+        sent = true;
+        wait = 10; // give the server time to accept or reject it
+    }
+
+    /** Did the block really appear? If not, don't try the same thing again. */
+    private void check(MinecraftClient mc, World schematic) {
+        sent = false;
+        BlockState want = schematic.getBlockState(target), have = mc.world.getBlockState(target);
+        if (have.isOf(want.getBlock()) && !halfSlab(want, have)) {
+            BlockPos placed = target;
+            // only blocks next to this one can have become possible, so only retry those
+            skipped.removeIf(failed -> failed.get(0).getManhattanDistance(placed) <= 2);
+            target = null;
+        } else {
+            AutoBuilder.say(mc, want.getBlock().getName().getString() + " at " + target.toShortString()
+                    + " did not place, doing something else");
+            skip();
+        }
     }
 
     /** Right-click a placed repeater (delay) or comparator (mode) until it matches. */
@@ -200,6 +216,7 @@ class Builder {
 
     /** Nearest spot, preferably level with the block, that it can be placed from. */
     private BlockPos spotFor(BlockPos t, Set<BlockPos> spots) {
+        if (skipped.stream().filter(failed -> failed.get(0).equals(t)).count() >= 4) return null;
         BlockPos best = null;
         for (BlockPos spot : spots) {
             if (!inReach(spot, t) || skipped.contains(List.of(t, spot))) continue;
