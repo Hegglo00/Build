@@ -12,6 +12,7 @@ import net.minecraft.block.enums.ChestType;
 import net.minecraft.block.enums.DoubleBlockHalf;
 import net.minecraft.block.enums.SlabType;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.AbstractSignEditScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemPlacementContext;
@@ -24,6 +25,7 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
@@ -36,6 +38,10 @@ class Builder {
     boolean running;
     private final Set<List<BlockPos>> skipped = new HashSet<>(); // (block, standing spot) pairs that failed
     private String problem = "";
+    private final Set<BlockPos> helpers = new LinkedHashSet<>(); // our own temporary blocks
+    private boolean climbing, eating;
+    private int pace = 10;
+    private boolean smooth; // gradual head turns: singleplayer and other servers, not DonutSMP
     private boolean sent; // a placement was sent and has not been checked yet
     private BlockPos pretend; // treated as solid while testing what a placement would block
     private BlockPos target;
@@ -44,7 +50,9 @@ class Builder {
     private int step, wait, stuck;
 
     void start(MinecraftClient mc) {
-        running = true; target = null; aim = null; wait = 0; sent = false; skipped.clear();
+        var server = mc.getCurrentServerEntry();
+        smooth = server == null || !server.address.toLowerCase().contains("donutsmp");
+        running = true; target = null; aim = null; wait = 0; sent = false; climbing = false; pace = 10; helpers.clear(); skipped.clear();
         AutoBuilder.say(mc, "Building started");
     }
 
@@ -53,6 +61,8 @@ class Builder {
         running = false;
         keys(mc, false, false, false);
         mc.options.sneakKey.setPressed(false);
+        mc.options.useKey.setPressed(false);
+        eating = false;
         if (why != null) AutoBuilder.say(mc, why);
     }
 
@@ -65,18 +75,34 @@ class Builder {
     void tick(MinecraftClient mc) {
         World schematic = SchematicWorldHandler.getSchematicWorld();
         if (schematic == null) { stop(mc, "No schematic loaded"); return; }
+        if (mc.currentScreen instanceof AbstractSignEditScreen) { mc.currentScreen.close(); return; }
         if (mc.currentScreen != null) { keys(mc, false, false, false); return; }
         ClientPlayerEntity p = mc.player;
         if (wait > 0) { wait--; return; }
 
         if (sent) { check(mc, schematic); return; }
+        if (eat(mc, p)) return;
 
         if (target == null || !needed(mc, schematic, target)) {
             aim = null;
-            if (!plan(mc, schematic)) { stop(mc, problem); return; }
+            climbing = false;
+            if (!plan(mc, schematic)) {
+                BlockPos under = p.getBlockPos().down();
+                if (helpers.contains(under)) { dig(mc, p, under); return; } // come back down
+                if (planClimb(mc, schematic)) return;
+                for (BlockPos helper : helpers) {
+                    if (p.getEyePos().distanceTo(Vec3d.ofCenter(helper)) < 4.5) { dig(mc, p, helper); return; }
+                }
+                stop(mc, helpers.isEmpty() ? problem : problem + " (" + helpers.size() + " helper blocks left)");
+                return;
+            }
         }
         if (step < path.size()) { walk(mc, p); return; }
 
+        if (climbing) {
+            if (!inReach(p.getBlockPos(), target)) { climb(mc, p, schematic); return; }
+            climbing = false;
+        }
         keys(mc, false, false, false);
         if (needsClicks(schematic.getBlockState(target), mc.world.getBlockState(target))) {
             adjust(mc, p);
@@ -100,15 +126,14 @@ class Builder {
         if (aim == null) { // turn first, place a couple of ticks later so the server sees the rotation
             aim = solve(mc, schematic, target, wanted);
             if (aim == null) skip(); // can't be placed from here, do another block first
-            else { look(p, aim.yaw(), aim.pitch()); wait = 2; }
             return;
         }
-        look(p, aim.yaw(), aim.pitch());
+        if (!turn(p, aim.yaw(), aim.pitch())) return; // click only once we are looking there
         mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, aim.hit());
         p.swingHand(Hand.MAIN_HAND);
         aim = null;
         sent = true;
-        wait = 10; // give the server time to accept or reject it
+        wait = pace; // give the server time to accept or reject it
     }
 
     /** Did the block really appear? If not, don't try the same thing again. */
@@ -116,11 +141,13 @@ class Builder {
         sent = false;
         BlockState want = schematic.getBlockState(target), have = mc.world.getBlockState(target);
         if (have.isOf(want.getBlock()) && !halfSlab(want, have)) {
+            pace = Math.max(8, pace - 1);
             BlockPos placed = target;
             // only blocks next to this one can have become possible, so only retry those
             skipped.removeIf(failed -> failed.get(0).getManhattanDistance(placed) <= 2);
             target = null;
         } else {
+            pace = Math.min(40, pace + 8); // server refused: slow down
             AutoBuilder.say(mc, want.getBlock().getName().getString() + " at " + target.toShortString()
                     + " did not place, doing something else");
             skip();
@@ -288,7 +315,7 @@ class Builder {
             return;
         }
         if (++stuck > 40) { skip(); return; }
-        look(p, yawTo(p, goal), 20);
+        turn(p, yawTo(p, goal), 20);
         // walk normally, only crouch right next to a drop we don't want to take
         double length = Math.max(flat, 0.01);
         BlockPos ahead = BlockPos.ofFloored(p.getX() + (goal.x - p.getX()) / length * 0.6, p.getY() + 0.5,
@@ -343,7 +370,7 @@ class Builder {
         search:
         for (Direction d : Direction.values()) {
             BlockPos n = pos.offset(d);
-            if (mc.world.getBlockState(n).isReplaceable()) continue;
+            if (helpers.contains(n) || mc.world.getBlockState(n).isReplaceable()) continue;
             Direction side = d.getOpposite();
             for (double height : new double[]{-0.25, 0.25}) {
                 Vec3d point = Vec3d.ofCenter(n).add(Vec3d.of(side.getVector()).multiply(0.5));
@@ -382,6 +409,128 @@ class Builder {
         // first half goes down single, the second half has to join it
         boolean partnerPlaced = mc.world.getBlockState(partner).isOf(want.getBlock());
         return got.get(Properties.CHEST_TYPE) == (partnerPlaced ? type : ChestType.SINGLE);
+    }
+
+    /** Walk under a block that is too high, then stack temporary blocks until it is in reach. */
+    private boolean planClimb(MinecraftClient mc, World schematic) {
+        if (helperSlot(mc.player) < 0) return false;
+        BlockPos start = BlockPos.ofFloored(mc.player.getX(), mc.player.getY() + 0.5, mc.player.getZ());
+        Map<BlockPos, BlockPos> from = reach(mc, start);
+        for (var placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
+            if (!placement.isEnabled()) continue;
+            for (var box : placement.getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED).values()) {
+                for (BlockPos pos : BlockPos.iterate(box.getPos1(), box.getPos2())) {
+                    if (!needed(mc, schematic, pos) || !supported(mc, pos)
+                            || find(mc.player, schematic.getBlockState(pos).getBlock().asItem()) < 0) continue;
+                    for (BlockPos base : from.keySet()) {
+                        int height = pos.getY() - base.getY();
+                        if (height < 3 || height > 30 || Math.abs(pos.getX() - base.getX()) > 2
+                                || Math.abs(pos.getZ() - base.getZ()) > 2
+                                || base.getX() == pos.getX() && base.getZ() == pos.getZ()
+                                || skipped.contains(List.of(pos.toImmutable(), base))) continue;
+                        go(pos.toImmutable(), base, start, from);
+                        climbing = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private int helperSlot(ClientPlayerEntity p) {
+        for (Item item : new Item[]{Items.DIRT, Items.COBBLESTONE, Items.NETHERRACK}) {
+            int slot = find(p, item);
+            if (slot >= 0) return slot;
+        }
+        return -1;
+    }
+
+    private void climb(MinecraftClient mc, ClientPlayerEntity p, World schematic) {
+        BlockPos feet = p.getBlockPos();
+        int slot = helperSlot(p);
+        boolean jumping = mc.options.jumpKey.isPressed();
+        if (++stuck > 40 || slot < 0 || !jumping && p.isOnGround()
+                && (!schematic.getBlockState(feet).isAir() || !open(mc, feet.up(2)))) {
+            keys(mc, false, false, false);
+            climbing = false;
+            skip();
+            return;
+        }
+        if (!hold(mc, p, slot)) return;
+        mc.options.sneakKey.setPressed(true);
+        keys(mc, false, false, true);
+        look(p, p.getYaw(), 90);
+        BlockPos below = BlockPos.ofFloored(p.getX(), p.getY() - 1.05, p.getZ());
+        if (!p.isOnGround() && mc.world.getBlockState(below).isReplaceable()
+                && !mc.world.getBlockState(below.down()).isReplaceable()) {
+            var hit = new BlockHitResult(Vec3d.ofBottomCenter(below), Direction.UP, below.down(), false);
+            mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
+            p.swingHand(Hand.MAIN_HAND);
+            helpers.add(below);
+            keys(mc, false, false, false);
+            stuck = 0;
+            wait = pace;
+        }
+    }
+
+    /** Breaks one of our own helper blocks with the best tool we carry. */
+    private void dig(MinecraftClient mc, ClientPlayerEntity p, BlockPos pos) {
+        BlockState state = mc.world.getBlockState(pos);
+        if (state.isReplaceable()) { helpers.remove(pos); wait = 8; return; }
+        var stacks = p.getInventory().getMainStacks();
+        int best = 0;
+        for (int i = 1; i < stacks.size(); i++)
+            if (stacks.get(i).getMiningSpeedMultiplier(state) > stacks.get(best).getMiningSpeedMultiplier(state)) best = i;
+        if (stacks.get(best).getMiningSpeedMultiplier(state) > 1 && !hold(mc, p, best)) return;
+        keys(mc, false, false, false);
+        mc.options.sneakKey.setPressed(true);
+        Vec3d c = Vec3d.ofCenter(pos);
+        look(p, yawTo(p, c), (float) Math.toDegrees(Math.atan2(p.getEyeY() - c.y, Math.hypot(c.x - p.getX(), c.z - p.getZ()))));
+        mc.interactionManager.updateBlockBreakingProgress(pos, Direction.UP);
+        p.swingHand(Hand.MAIN_HAND);
+    }
+
+    /** Puts an inventory slot in the hand. False while the item is still moving. */
+    private boolean hold(MinecraftClient mc, ClientPlayerEntity p, int slot) {
+        if (slot > 8) {
+            mc.interactionManager.clickSlot(p.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, p);
+            wait = 5;
+            return false;
+        }
+        p.getInventory().setSelectedSlot(slot);
+        return true;
+    }
+
+    private boolean eat(MinecraftClient mc, ClientPlayerEntity p) {
+        int slot = -1;
+        if (p.getHungerManager().getFoodLevel() <= (eating ? 18 : 14) && p.isOnGround()) {
+            for (Item food : new Item[]{Items.COOKED_BEEF, Items.COOKED_PORKCHOP, Items.GOLDEN_CARROT,
+                    Items.COOKED_CHICKEN, Items.BREAD, Items.BAKED_POTATO})
+                if (slot < 0) slot = find(p, food);
+        }
+        if (slot < 0) {
+            if (eating) mc.options.useKey.setPressed(false);
+            eating = false;
+            return false;
+        }
+        keys(mc, false, false, false);
+        mc.options.sneakKey.setPressed(true);
+        aim = null;
+        if (hold(mc, p, slot)) {
+            mc.options.useKey.setPressed(true);
+            eating = true;
+        }
+        return true;
+    }
+
+    /** Turns towards an angle. True once we were already facing it. */
+    private boolean turn(ClientPlayerEntity p, float yaw, float pitch) {
+        float dy = MathHelper.wrapDegrees(yaw - p.getYaw()), dp = pitch - p.getPitch();
+        if (Math.abs(dy) < 0.5f && Math.abs(dp) < 0.5f) return true;
+        float max = smooth ? 20 : 360;
+        look(p, p.getYaw() + MathHelper.clamp(dy, -max, max), p.getPitch() + MathHelper.clamp(dp, -max, max));
+        return false;
     }
 
     private static void look(ClientPlayerEntity p, float yaw, float pitch) {

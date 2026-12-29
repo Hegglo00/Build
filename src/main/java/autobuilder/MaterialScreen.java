@@ -28,7 +28,26 @@ class MaterialScreen extends Screen {
             else if (!confirming) { confirming = true; auction.status = "Click again to spend about " + Auction.money(total()); }
             else { auction.buy(materials); close(); }
         });
+        if (client.player.getAbilities().creativeMode && client.isInSingleplayer())
+            addDrawableChild(ButtonWidget.builder(Text.literal("Materials"), b -> giveMaterials())
+                    .dimensions(width - 84, 4, 80, 20).build());
         button("Stop", width / 2 + 54, () -> { auction.cancel(); auction.status = "Stopped"; });
+    }
+
+    /** Creative only: one stack of each block in the schematic, into empty slots. */
+    private void giveMaterials() {
+        var inventory = client.player.getInventory();
+        int slot = 0, given = 0;
+        for (Item item : materials.keySet()) {
+            if (Materials.missing(item, 1) == 0) continue;
+            while (slot < 36 && !inventory.getStack(slot).isEmpty()) slot++;
+            if (slot == 36) break;
+            var stack = new net.minecraft.item.ItemStack(item, item.getMaxCount());
+            inventory.setStack(slot, stack.copy());
+            client.interactionManager.clickCreativeStack(stack, slot < 9 ? slot + 36 : slot);
+            given++;
+        }
+        auction.status = "Added " + given + " stacks";
     }
 
     private void button(String label, int x, Runnable action) {
