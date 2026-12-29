@@ -4,6 +4,10 @@ import fi.dy.masa.litematica.data.DataManager;
 import fi.dy.masa.litematica.schematic.placement.SubRegionPlacement;
 import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.DoorBlock;
+import net.minecraft.block.FenceGateBlock;
+import net.minecraft.block.TrapdoorBlock;
 import net.minecraft.block.ChestBlock;
 import net.minecraft.block.ComparatorBlock;
 import net.minecraft.block.RepeaterBlock;
@@ -27,6 +31,7 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.shape.VoxelShape;
 import net.minecraft.world.World;
 
 import java.util.*;
@@ -43,6 +48,11 @@ class Builder {
     private int pace = 10;
     private boolean smooth; // gradual head turns: singleplayer and other servers, not DonutSMP
     private boolean sent; // a placement was sent and has not been checked yet
+    private BlockState pretendState;
+    private final Map<BlockPos, Integer> clicks = new HashMap<>();
+    private final Set<List<BlockPos>> badMoves = new HashSet<>(); // (from, to) steps that did not work
+    private Vec3d lastPos = Vec3d.ZERO;
+    private int still;
     private BlockPos pretend; // treated as solid while testing what a placement would block
     private BlockPos target;
     private Aim aim;
@@ -52,8 +62,14 @@ class Builder {
     void start(MinecraftClient mc) {
         var server = mc.getCurrentServerEntry();
         smooth = server == null || !server.address.toLowerCase().contains("donutsmp");
-        running = true; target = null; aim = null; wait = 0; sent = false; climbing = false; pace = 10; helpers.clear(); skipped.clear();
+        running = true; target = null; aim = null; wait = 0; sent = false; climbing = false; pace = 10; skipped.clear(); clicks.clear(); badMoves.clear();
         AutoBuilder.say(mc, "Building started");
+        StringJoiner missing = new StringJoiner(", ");
+        Materials.read().forEach((item, total) -> {
+            int need = Materials.missing(item, total);
+            if (need > 0) missing.add(need + " " + item.getName().getString());
+        });
+        if (missing.length() > 0) AutoBuilder.say(mc, "Not in inventory (may include already placed): " + missing);
     }
 
     void stop(MinecraftClient mc, String why) {
@@ -159,13 +175,22 @@ class Builder {
         mc.options.sneakKey.setPressed(false);
         if (++stuck > 40) { skip(); return; }
         if (p.isSneaking()) return;
+        // redstone power can hold a block open or shut, so don't click forever
+        if (clicks.getOrDefault(target, 0) >= 8) { skip(); return; }
         Vec3d point = Vec3d.ofBottomCenter(target).add(0, 0.125, 0);
         if (p.getEyePos().distanceTo(point) > 4.5) { skip(); return; }
         look(p, yawTo(p, point), 45);
         mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(point, Direction.UP, target, false));
         p.swingHand(Hand.MAIN_HAND);
+        clicks.merge(target, 1, Integer::sum);
         stuck = 0;
         wait = 8; // let the server update before checking again
+    }
+
+    private static boolean handOpenable(BlockState state) {
+        var block = state.getBlock();
+        if (block == Blocks.IRON_DOOR || block == Blocks.IRON_TRAPDOOR) return false;
+        return block instanceof TrapdoorBlock || block instanceof DoorBlock || block instanceof FenceGateBlock;
     }
 
     private boolean needsClicks(BlockState want, BlockState have) {
@@ -173,7 +198,8 @@ class Builder {
         for (Property<?> prop : want.getProperties()) {
             String name = prop.getName();
             if ((name.equals("delay") && want.getBlock() instanceof RepeaterBlock
-                    || name.equals("mode") && want.getBlock() instanceof ComparatorBlock)
+                    || name.equals("mode") && want.getBlock() instanceof ComparatorBlock
+                    || name.equals("open") && handOpenable(want))
                     && !want.get(prop).equals(have.get(prop))) return true;
         }
         return false;
@@ -262,6 +288,7 @@ class Builder {
     private boolean blocksOthers(MinecraftClient mc, World schematic, BlockPos t, BlockPos spot, List<BlockPos> others) {
         if (schematic.getBlockState(t).getCollisionShape(schematic, t).isEmpty()) return false;
         pretend = t;
+        pretendState = schematic.getBlockState(t);
         Set<BlockPos> after = reach(mc, spot).keySet();
         pretend = null;
         for (BlockPos other : others) {
@@ -270,18 +297,23 @@ class Builder {
         return false;
     }
 
-    /** Every spot we can walk or jump to, including on top of blocks already placed. */
+    /** Every spot we can walk or jump to, judged by the real collision heights. */
     private Map<BlockPos, BlockPos> reach(MinecraftClient mc, BlockPos start) {
         Map<BlockPos, BlockPos> from = new LinkedHashMap<>();
         Deque<BlockPos> queue = new ArrayDeque<>(List.of(start));
         from.put(start, start);
         while (!queue.isEmpty() && from.size() < 3000) {
             BlockPos here = queue.poll();
+            double height = surface(mc, here);
+            if (Double.isNaN(height)) height = mc.player.getY();
             for (Direction d : Direction.Type.HORIZONTAL) {
                 for (int dy = 1; dy >= -3; dy--) {
                     BlockPos next = here.offset(d).up(dy);
-                    if (!standable(mc, next)) continue;
-                    if (dy == 1 && !open(mc, here.up(2))) continue; // no room to jump
+                    double to = surface(mc, next);
+                    if (Double.isNaN(to)) continue;
+                    double rise = to - height;
+                    if (rise > 1.25 || rise < -3.2 || badMoves.contains(List.of(here, next))) continue;
+                    if (rise > 0.6 && !open(mc, here.up(2))) continue; // no room to jump
                     if (dy < 0 && !open(mc, here.offset(d).up())) continue;
                     if (from.putIfAbsent(next, here) == null) queue.add(next);
                     break;
@@ -306,34 +338,60 @@ class Builder {
 
     private void walk(MinecraftClient mc, ClientPlayerEntity p) {
         BlockPos next = path.get(step);
+        double height = surface(mc, next);
+        if (Double.isNaN(height)) height = next.getY();
         Vec3d goal = Vec3d.ofBottomCenter(next);
         double flat = Math.hypot(goal.x - p.getX(), goal.z - p.getZ());
-        if (flat < 0.25 && Math.abs(p.getY() - next.getY()) < 0.6) {
+        if (flat < 0.25 && Math.abs(p.getY() - height) < 0.6) {
             step++;
             stuck = 0;
             keys(mc, false, false, false);
             return;
         }
-        if (++stuck > 40) { skip(); return; }
+        still = p.getPos().squaredDistanceTo(lastPos) < 0.002 ? still + 1 : 0;
+        lastPos = p.getPos();
+        if (++stuck > 60 || still > 20) { // blocked: remember this step and find another way
+            if (step > 0) badMoves.add(List.of(path.get(step - 1), next));
+            else skipped.add(List.of(target, path.get(path.size() - 1)));
+            keys(mc, false, false, false);
+            target = null;
+            still = 0;
+            return;
+        }
         turn(p, yawTo(p, goal), 20);
         // walk normally, only crouch right next to a drop we don't want to take
         double length = Math.max(flat, 0.01);
         BlockPos ahead = BlockPos.ofFloored(p.getX() + (goal.x - p.getX()) / length * 0.6, p.getY() + 0.5,
                 p.getZ() + (goal.z - p.getZ()) / length * 0.6);
         boolean drop = open(mc, ahead.down()) && open(mc, ahead.down(2));
-        mc.options.sneakKey.setPressed(drop && next.getY() >= p.getY() - 0.5);
-        keys(mc, true, false, next.getY() > p.getY() + 0.5 && p.isOnGround());
+        mc.options.sneakKey.setPressed(drop && height >= p.getY() - 0.5);
+        keys(mc, true, false, height > p.getY() + 0.6 && p.isOnGround());
     }
 
-    private boolean standable(MinecraftClient mc, BlockPos pos) {
-        return open(mc, pos) && open(mc, pos.up()) && (pos.down().equals(pretend)
-                || !mc.world.getBlockState(pos.down()).getCollisionShape(mc.world, pos.down()).isEmpty());
+    private VoxelShape shape(MinecraftClient mc, BlockPos pos) {
+        if (pos.equals(pretend)) return pretendState.getCollisionShape(mc.world, pos);
+        return mc.world.getBlockState(pos).getCollisionShape(mc.world, pos);
+    }
+
+    /** Height your feet would be at in this cell, or NaN if you cannot stand there. */
+    private double surface(MinecraftClient mc, BlockPos pos) {
+        VoxelShape own = shape(mc, pos);
+        double y;
+        if (!own.isEmpty()) { // carpet, snow and other very low blocks
+            if (own.getMax(Direction.Axis.Y) >= 0.5) return Double.NaN;
+            y = pos.getY() + own.getMax(Direction.Axis.Y);
+        } else {
+            VoxelShape below = shape(mc, pos.down());
+            if (below.isEmpty() || below.getMax(Direction.Axis.Y) < 0.5) return Double.NaN;
+            y = pos.getY() - 1 + below.getMax(Direction.Axis.Y); // walls and fences are 1.5 tall
+        }
+        if (!mc.world.getBlockState(pos).getFluidState().isEmpty() || !open(mc, pos.up())) return Double.NaN;
+        if (y > pos.getY() && !open(mc, pos.up(2))) return Double.NaN;
+        return y;
     }
 
     private boolean open(MinecraftClient mc, BlockPos pos) {
-        if (pos.equals(pretend)) return false;
-        BlockState state = mc.world.getBlockState(pos);
-        return state.getCollisionShape(mc.world, pos).isEmpty() && state.getFluidState().isEmpty();
+        return shape(mc, pos).isEmpty() && mc.world.getBlockState(pos).getFluidState().isEmpty();
     }
 
     private boolean supported(MinecraftClient mc, BlockPos pos) {
@@ -348,7 +406,8 @@ class Builder {
         // second halves of doors and beds place themselves
         if (want.contains(Properties.DOUBLE_BLOCK_HALF) && want.get(Properties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.UPPER) return false;
         if (want.contains(Properties.BED_PART) && want.get(Properties.BED_PART) == BedPart.HEAD) return false;
-        return have.isReplaceable() || halfSlab(want, have) || needsClicks(want, have);
+        return have.isReplaceable() || halfSlab(want, have)
+                || needsClicks(want, have) && clicks.getOrDefault(pos, 0) < 8;
     }
 
     private boolean halfSlab(BlockState want, BlockState have) {
@@ -439,7 +498,7 @@ class Builder {
     }
 
     private int helperSlot(ClientPlayerEntity p) {
-        for (Item item : new Item[]{Items.DIRT, Items.COBBLESTONE, Items.NETHERRACK}) {
+        for (Item item : new Item[]{Items.DIRT, Items.COBBLESTONE, Items.GLASS}) {
             int slot = find(p, item);
             if (slot >= 0) return slot;
         }
@@ -477,7 +536,12 @@ class Builder {
     /** Breaks one of our own helper blocks with the best tool we carry. */
     private void dig(MinecraftClient mc, ClientPlayerEntity p, BlockPos pos) {
         BlockState state = mc.world.getBlockState(pos);
-        if (state.isReplaceable()) { helpers.remove(pos); wait = 8; return; }
+        if (state.isReplaceable() || !(state.isOf(Blocks.DIRT) || state.isOf(Blocks.GRASS_BLOCK)
+                || state.isOf(Blocks.COBBLESTONE) || state.isOf(Blocks.GLASS))) {
+            helpers.remove(pos);
+            wait = 8;
+            return;
+        }
         var stacks = p.getInventory().getMainStacks();
         int best = 0;
         for (int i = 1; i < stacks.size(); i++)
