@@ -31,6 +31,10 @@ class MaterialScreen extends Screen {
         if (client.player.getAbilities().creativeMode && client.isInSingleplayer())
             addDrawableChild(ButtonWidget.builder(Text.literal("Materials"), b -> giveMaterials())
                     .dimensions(width - 84, 4, 80, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("Speed: " + Builder.speed), b -> {
+            Builder.speed = Builder.Speed.values()[(Builder.speed.ordinal() + 1) % 3];
+            b.setMessage(Text.literal("Speed: " + Builder.speed));
+        }).dimensions(4, 4, 100, 20).build());
         button("Stop", width / 2 + 54, () -> { auction.cancel(); auction.status = "Stopped"; });
     }
 
