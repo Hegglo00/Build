@@ -21,10 +21,18 @@ class Auction {
     String status = "";
     private final Deque<Job> jobs = new ArrayDeque<>();
     private int phase, wait, timeout, before;
+    private double cap = Double.MAX_VALUE; // most we will pay for one listing
 
     boolean busy() { return !jobs.isEmpty(); }
 
-    void cancel() { jobs.clear(); phase = 0; }
+    void cancel() { jobs.clear(); phase = 0; wait = 0; timeout = 0; cap = Double.MAX_VALUE; }
+
+    /** Look up one stack, then buy it if it costs no more than the limit. */
+    void buyStack(Item item, double limit) {
+        cancel(); cap = limit; status = "Buying " + item.getName().getString();
+        jobs.add(new Job(item, true, false));
+        jobs.add(new Job(item, true, true));
+    }
 
     void scan(Collection<Item> items) {
         cancel(); prices.clear(); status = "Scanning...";
@@ -91,7 +99,7 @@ class Auction {
             }
             Price p = prices.get(job.item());
             double expected = job.stack() ? p.stack : p.single;
-            if (slot < 0 || best > expected * 1.2) { fail(mc, "Price went up or listing gone, scan again"); return; }
+            if (slot < 0 || best > expected * 1.2 || best > cap) { fail(mc, "No listing at an acceptable price"); return; }
             before = Materials.missing(job.item(), Integer.MAX_VALUE);
             mc.interactionManager.clickSlot(menu.syncId, slot, 0, SlotActionType.PICKUP, player);
             next(2, 15);

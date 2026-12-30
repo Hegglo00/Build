@@ -15,6 +15,7 @@ public class AutoBuilder implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        builder.auction = auction;
         KeyBinding toggle = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "Toggle Auto Builder", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_K, "Auto Builder"));
         KeyBinding gui = KeyBindingHelper.registerKeyBinding(new KeyBinding(
@@ -23,7 +24,7 @@ public class AutoBuilder implements ClientModInitializer {
             if (mc.player == null || mc.world == null) { builder.stop(mc, null); auction.cancel(); return; }
             while (gui.wasPressed()) { builder.stop(mc, null); mc.setScreen(new MaterialScreen(auction)); }
             while (toggle.wasPressed()) {
-                if (builder.running) builder.stop(mc, "Stopped");
+                if (builder.running) { auction.cancel(); builder.stop(mc, "Stopped"); }
                 else builder.start(mc);
             }
             if (auction.busy()) auction.tick(mc);
